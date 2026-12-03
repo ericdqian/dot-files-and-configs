@@ -1,6 +1,8 @@
 local M = {}
 
 function M.setup()
+    require("config.lsp.messages").install_one_line_lsp_notifications()
+
     local capabilities = require("cmp_nvim_lsp").default_capabilities()
 
     local custom_attach = function(client, bufnr)

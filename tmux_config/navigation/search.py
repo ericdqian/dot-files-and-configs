@@ -507,11 +507,13 @@ def select_destination(destination_session, clients, wezterm_panes, current_clie
     return current_client, None
 
 
+PANE_OPTION_READ_CHUNK_SIZE = 20
+
+
 def collect_pane_rows():
     pane_listing = run(['tmux', 'list-panes', '-a', '-F',
                         '#{pane_id}\t#{session_name}\t#{window_name}\t#{window_index}.#{pane_index}\t#{pane_current_path}\t#{pane_current_command}\t#{window_id}\t#{?@agent_window_access,#{@agent_window_access},0}\t#{?@agent_pane_access,#{@agent_pane_access},0}\t#{pane_active}'], check=True)
     pane_rows = []
-    option_commands = ['tmux']
     for pane_line in pane_listing.splitlines():
         pane_id, session_name, window_name, pane_location, working_directory, command, window_id, window_access, pane_access, pane_active = pane_line.split('\t')
         if is_feedback_session(session_name):
@@ -522,17 +524,24 @@ def collect_pane_rows():
                           'window': window_id, 'window_access': int(window_access or 0),
                           'pane_access': int(pane_access or 0), 'active': pane_active == '1',
                           'directory': working_directory, 'associations': []})
-        if len(option_commands) > 1:
-            option_commands.append(';')
-        option_commands.extend(['display-message', '-p', '-t', pane_id, 'agent-pane #{pane_id}', ';',
-                                'show-options', '-p', '-t', pane_id, ';',
-                                'display-message', '-p', '-t', pane_id, 'agent-owner #{@agent_nav_owner}'])
     if not pane_rows:
         return []
-    # One tmux request reads every pane, instead of spawning a client per association.
+    # A few tmux requests read every pane, instead of spawning a client per
+    # association. tmux rejects one request covering every pane on a busy
+    # server ("command too long"), which silently dropped every window owner.
+    option_lines = []
+    for chunk_start in range(0, len(pane_rows), PANE_OPTION_READ_CHUNK_SIZE):
+        option_commands = ['tmux']
+        for pane_row in pane_rows[chunk_start:chunk_start + PANE_OPTION_READ_CHUNK_SIZE]:
+            if len(option_commands) > 1:
+                option_commands.append(';')
+            option_commands.extend(['display-message', '-p', '-t', pane_row['pane'], 'agent-pane #{pane_id}', ';',
+                                    'show-options', '-p', '-t', pane_row['pane'], ';',
+                                    'display-message', '-p', '-t', pane_row['pane'], 'agent-owner #{@agent_nav_owner}'])
+        option_lines.extend(run(option_commands).splitlines())
     pane_rows_by_id = {row['pane']: row for row in pane_rows}
     current_pane_id = ''
-    for option_line in run(option_commands).splitlines():
+    for option_line in option_lines:
         if option_line.startswith('agent-pane '):
             current_pane_id = option_line.split(' ', 1)[1]
         elif option_line.startswith('agent-owner '):

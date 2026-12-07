@@ -14,6 +14,9 @@ function M.setup()
             "tflint",
             "eslint",
         },
+        -- Mason also has pyright installed, and enabling it would run a second
+        -- Python server beside basedpyright with duplicate diagnostics.
+        automatic_enable = { exclude = { "pyright" } },
     })
 end
 

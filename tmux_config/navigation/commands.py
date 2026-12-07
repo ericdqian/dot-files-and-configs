@@ -1,4 +1,4 @@
-"""Run navigation commands without consuming interactive input."""
+"""Run tmux navigation commands without consuming interactive input."""
 import subprocess
 
 

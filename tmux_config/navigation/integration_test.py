@@ -193,6 +193,11 @@ with tempfile.TemporaryDirectory(prefix='agent-search-') as directory:
         tmux('new-session', '-d', '-s', 'claimed-session', '-c', repository)
         source_pane_id = tmux('display-message', '-p', '-t', 'claimed-session', '#{pane_id}')
         claimed_checkout = str(Path(directory, 'claimed-worktree'))
+        # start only places windows; agents create worktrees with worktree-manager first.
+        missing_start = subprocess.run(['python3', search_script, 'start', 'feature-claimed', '--checkout', claimed_checkout,
+                                        '--pane', source_pane_id], cwd=repository, env=environment, capture_output=True, text=True)
+        assert missing_start.returncode != 0 and 'worktree-manager --branch feature-claimed' in missing_start.stderr, missing_start
+        command('git', '-C', repository, 'worktree', 'add', '-q', '-b', 'feature-claimed', claimed_checkout)
         start_result = subprocess.run(['python3', search_script, 'start', 'feature-claimed', '--checkout', claimed_checkout,
                                        '--name', 'Claimed feature', '--pane', source_pane_id],
                                       cwd=repository, env=environment, capture_output=True, text=True)
@@ -203,12 +208,11 @@ with tempfile.TemporaryDirectory(prefix='agent-search-') as directory:
             'display-message', '-p', '-t', source_pane_id, '#{session_id}')
         assert tmux('display-message', '-p', '-t', claimed_pane_id, '#{window_name}') == 'Claimed feature'
         assert tmux('display-message', '-p', '-t', source_pane_id, '#{@agent_nav_owner}') == ''
-        # Starting again reuses both the existing worktree and its one owning window.
+        # Starting again reuses the branch's one owning window.
         repeated_start = subprocess.run(['python3', search_script, 'start', 'feature-claimed',
-                                         '--checkout', str(Path(directory, 'unused-worktree')), '--pane', source_pane_id],
+                                         '--checkout', claimed_checkout, '--pane', source_pane_id],
                                         cwd=repository, env=environment, check=True, capture_output=True, text=True)
         assert f'Pane: {claimed_pane_id}' in repeated_start.stdout, repeated_start.stdout
-        assert not Path(directory, 'unused-worktree').exists()
         claim_environment = {**environment, 'PATH': test_environment['PATH']}
         subprocess.run(['python3', search_script, 'claim', 'https://github.com/owner/repo/pull/124',
                         '--checkout', claimed_checkout, '--pane', claimed_pane_id],
@@ -293,6 +297,8 @@ with tempfile.TemporaryDirectory(prefix='agent-search-') as directory:
                        env=environment, check=True, capture_output=True)
         command('git', '-C', other_repository, '-c', 'user.name=Test', '-c', 'user.email=test@example.com',
                 '-c', 'core.hooksPath=/dev/null', 'commit', '--allow-empty', '-m', 'Initial')
+        command('git', '-C', other_repository, 'worktree', 'add', '-q', '-b', 'cross-repository',
+                str(Path(directory, 'cross-repository-worktree')))
         routed_start = subprocess.run(['python3', search_script, 'start', 'cross-repository',
                                        '--checkout', str(Path(directory, 'cross-repository-worktree')),
                                        '--name', 'Cross repository task', '--pane', pane_one],

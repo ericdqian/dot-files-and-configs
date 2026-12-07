@@ -76,51 +76,6 @@ _load_worktree_manager_shell_integration() {
 
 add-zsh-hook -Uz precmd _load_worktree_manager_shell_integration
 
-cwt() {
-  local wt
-
-  wt="$(_resolve_worktree "$1")" || return
-  [[ -n "$wt" ]] || return
-
-  cd "$wt" || return
-}
-
-_resolve_worktree() {
-  local navigation_script="${${functions_source[_resolve_worktree]:A}:h:h}/navigation/cli.py"
-
-  _emit_worktrees | python3 "$navigation_script" pick-worktree -- "$1"
-}
-
-_emit_worktrees() {
-  git worktree list --porcelain -z
-}
-
-ccwt() {
-  local wt
-  local -a workspace_files
-  local open_target
-
-  wt="$(_resolve_worktree "$1")" || return
-  [[ -n "$wt" ]] || return
-
-  workspace_files=(
-    "$wt"/*.code-workspace(N)
-  )
-
-  open_target="${workspace_files[1]:-$wt}"
-  cursor "$open_target"
-}
-
-cnwt() {
-  local wt
-
-  wt="$(_resolve_worktree "$1")" || return
-  [[ -n "$wt" ]] || return
-
-  cd "$wt" || return
-  nvim .
-}
-
 dwtp() {
   local wt
   local current_branch

@@ -44,29 +44,22 @@ nvim --headless -u NONE -i NONE -l nvim_config/tests/markdown_lsp.lua
 
 ## Worktree navigation
 
-`dwt` is provided by [worktree-manager](https://github.com/ericdqian/worktree-manager).
-Install a build that includes `remove-current` and put it on your `PATH`. Zsh
-loads `dwt` and `wt` from `worktree-manager shell-init` at the first prompt.
+`wt`, `cwt`, and `dwt` come from
+[worktree-manager](https://github.com/ericdqian/worktree-manager). Install a build
+that includes `pick` and `picker run`, and put it on your `PATH`. Zsh loads the
+three functions from `worktree-manager shell-init` at the first prompt.
 
-`cwt` switches to an existing worktree by path or branch, or opens a fuzzy picker
-when there is no exact match. It also accepts a PR number (`cwt 42`, `cwt '#42'`)
-or URL (`cwt https://github.com/OWNER/REPO/pull/42`). PR lookup requires an
-authenticated GitHub CLI (`gh`) and Python 3. It uses the shared `navigation/` PR
-resolver to find an existing local worktree for the PR's head branch, and works
-outside tmux too. URLs must belong to the current repository; PR lookup errors and
-missing worktrees report an error. These commands do not create worktrees.
-`ccwt` (Cursor) and `cnwt` (Neovim) accept the same arguments. You can also paste
-PR numbers or full URLs into the picker after running any of these commands.
-Interactive PR searches share tmux navigation's five-minute cache; explicit PR
-arguments resolve a fresh head. Failed lookups stay visible in the picker and
-are not cached. Clearing the PR query restores ordinary fuzzy filtering.
+- `wt` creates a worktree and runs the repository's setup commands. Agents use
+  `worktree-manager --branch BRANCH --base BASE` to skip the base-branch picker.
+- `cwt` switches to an existing worktree by path, branch, PR number, or PR URL, or
+  opens a fuzzy picker. Pasting a PR into the picker looks it up live.
+- `dwt` removes the current worktree and keeps its branch.
 
-The top-level `navigation/` package owns GitHub resolution, repository identity,
-PR caching, and the complete fzf picker flow: snapshots, query filtering, reloads,
-and selection validation. Both shell worktree commands and
-`tmux_config/navigation/search.py` use it. Tmux pane and window behavior stays
-under `tmux_config/`. Script paths resolve installed symlinks back to this checkout,
-so no Python package installation or `PYTHONPATH` configuration is needed.
+worktree-manager also owns the live-lookup picker (`worktree-manager picker run`)
+and the five-minute PR cache. The tmux window picker below uses both, so it
+needs worktree-manager installed too. Tmux pane and window behavior stays under
+`tmux_config/navigation/`. Script paths resolve installed symlinks back to this
+checkout, so no Python package installation or `PYTHONPATH` configuration is needed.
 
 ## Claude session routing
 
@@ -146,7 +139,7 @@ returns that new tab to your configured interactive login shell; exiting that
 shell closes the tab. Without WezTerm, the current tmux client switches to the destination. The popup closes
 and redraws before routing, and routing commands cannot read terminal input. Unrecorded, uncached URLs require authenticated `gh` access;
 ordinary window/branch search filters the cached list live in fzf, without a typing
-delay or Python filtering process. Exact branch claims retain ownership precedence. The picker requires Python 3.9+ and
+delay or Python filtering process. Exact branch claims retain ownership precedence. The picker requires Python 3.9+, worktree-manager, and
 fzf with interactive reload and preview support (tested with fzf 0.70 and tmux 3.6a).
 
 Branches and PRs come only from explicit `start`, `claim`, and `link` records.
@@ -165,18 +158,19 @@ name, window index, and every pane directory match the snapshot. Restoring never
 overwrites a live option or gives a branch to a second window. Claims made after
 the last save (every 15 minutes, or **Ctrl+b Ctrl+s**) are not yet in the snapshot.
 
-For a new task, create a dedicated worktree and claim it for the agent’s pane:
+For a new task, create a dedicated worktree with worktree-manager, then open
+and claim a window for it:
 
 ```sh
+worktree-manager --branch eq/feat/example --base origin/main   # prints path: …
 python3 ~/.tmux/navigation/search.py start eq/feat/example \
-  --checkout ../repo-worktrees/example --base origin/main
+  --checkout .worktrees/<printed-name>
 ```
 
-Run from the repository and choose the base according to that repository’s
-instructions. `start` creates a new branch from the base, or checks out an
-existing local branch, without changing the shared checkout. It does not move
-an agent’s working directory: use the returned worktree path for subsequent
-commands. A branch already checked out elsewhere is rejected by Git.
+Choose the base according to the repository’s instructions. `start` never creates
+worktrees: it rejects a path that is not a worktree on the named branch, so
+repository setup commands always run through worktree-manager. It does not move
+an agent’s working directory: use the worktree path for subsequent commands.
 
 For an existing isolated worktree, claim its current branch and then its PR:
 
@@ -190,7 +184,7 @@ Claims validate that the worktree is on the requested branch. They retain the
 canonical worktree root, branch, PR URL, and agent session ID when available.
 Outside the target tmux pane, pass its known stable `--pane %ID`; never guess a
 pane from whichever client happens to be active. Agents outside tmux have no
-picker destination and should create worktrees with Git directly.
+picker destination and only need worktree-manager.
 
 To explicitly backfill earlier work whose branch is no longer checked out, use
 `link` from its repository with a branch name or PR URL:

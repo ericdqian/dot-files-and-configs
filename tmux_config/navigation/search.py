@@ -15,10 +15,8 @@ from pathlib import Path
 
 # Resolve the checkout behind installed symlinks so hooks can run from any directory.
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-from navigation import github, picker, worktrees
-from navigation.picker import query_result_path, update_query_results, print_accept_action
-from navigation.commands import run
-from tmux_config.navigation import claim_snapshot
+from tmux_config.navigation import claim_snapshot, github
+from tmux_config.navigation.commands import run
 
 OPTION_PREFIX = '@agent_nav_'
 
@@ -26,13 +24,12 @@ OPTION_PREFIX = '@agent_nav_'
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('action', choices=['open', 'open-pr', 'start', 'claim', 'record-access', 'link', 'save-claims', 'restore-claims',
-                                                   'pick', 'preview', 'query', 'accept'])
+                                                   'pick', 'preview'])
     parser.add_argument('reference', nargs='?', default='')
     parser.add_argument('--pane', default=os.environ.get('TMUX_PANE', ''))
     parser.add_argument('--client', default='')
     parser.add_argument('--data', default='')
     parser.add_argument('--checkout', default='')
-    parser.add_argument('--base', default='HEAD')
     parser.add_argument('--name', default='', help='Short description for the branch window.')
     parser.add_argument('--session', default='', help='Exact destination tmux session name or stable $ID.')
     parser.add_argument('--agent-session', default=os.environ.get('CODEX_SESSION_ID', os.environ.get('CLAUDE_CODE_SESSION_ID', '')))
@@ -56,7 +53,7 @@ def execute_action(arguments):
     elif arguments.action == 'record-access':
         record_pane_access(arguments.pane)
     elif arguments.action == 'start':
-        start_branch_window(arguments.pane, arguments.reference, arguments.checkout, arguments.base,
+        start_branch_window(arguments.pane, arguments.reference, arguments.checkout,
                             arguments.name, arguments.agent_session, arguments.session)
     elif arguments.action == 'claim':
         record_branch(arguments.pane, arguments.checkout or os.getcwd(), arguments.reference,
@@ -73,10 +70,6 @@ def execute_action(arguments):
         save_claim_snapshot(Path(arguments.data) if arguments.data else default_snapshot_path())
     elif arguments.action == 'restore-claims':
         restore_claim_snapshot(Path(arguments.data) if arguments.data else default_snapshot_path())
-    elif arguments.action == 'accept':
-        print_accept_action(Path(arguments.data), arguments.reference, arguments.pane)
-    elif arguments.action == 'query':
-        update_query_results(Path(arguments.data), arguments.reference)
     elif arguments.action == 'preview':
         pane_rows_by_id = json.loads(Path(arguments.data).read_text())
         selected_pane = pane_rows_by_id.get(arguments.reference)
@@ -114,11 +107,11 @@ def record_pane_access(pane_id):
          'set-option', '-w', '-t', pane_id, '@agent_window_access', accessed_at], check=True)
 
 
-def start_branch_window(pane_id, branch, checkout, base, window_name='', session_id='', target_session=''):
+def start_branch_window(pane_id, branch, checkout, window_name='', session_id='', target_session=''):
     if not re.fullmatch(r'%\d+', pane_id) or not branch or not checkout:
-        raise ValueError('start requires a branch, --checkout PATH, and a stable source --pane %ID.')
+        raise ValueError('start requires a branch, --checkout of its existing worktree, and a stable source --pane %ID.')
     source_session = run(['tmux', 'display-message', '-p', '-t', pane_id, '#{session_id}'], check=True)
-    checkout_path = create_agent_worktree(pane_id, branch, checkout, base)
+    checkout_path = existing_branch_worktree(branch, checkout)
     repository = github.repository_identity(run(['git', '-C', str(checkout_path), 'remote', 'get-url', 'origin'])) or str(checkout_path)
     existing_window = next((window for window in claimed_windows()
                             if (window['owner']['repository'] == repository or window['owner']['checkout'] == str(checkout_path))
@@ -147,6 +140,19 @@ def start_branch_window(pane_id, branch, checkout, base, window_name='', session
     print(f'Worktree: {checkout_path}\nPane: {destination_pane}\n'
           f'Use this worktree and --pane {destination_pane} for subsequent navigation commands. '
           'The running agent has not moved; launch any continuation in the destination window.')
+
+
+def existing_branch_worktree(branch, checkout):
+    # worktree-manager creates worktrees so repository setup commands run; start only places windows.
+    requested_path = Path(checkout).expanduser()
+    checkout_root = run(['git', '-C', str(requested_path), 'rev-parse', '--show-toplevel']) if requested_path.is_dir() else ''
+    if not checkout_root:
+        raise ValueError(f'{checkout} is not a Git worktree. Create it first with '
+                         f'`worktree-manager --branch {branch} --base BASE`.')
+    checkout_branch = run(['git', '-C', checkout_root, 'branch', '--show-current'])
+    if checkout_branch != branch:
+        raise ValueError(f"{checkout_root} is on {checkout_branch or 'a detached HEAD'}, not {branch}.")
+    return Path(checkout_root).resolve()
 
 
 def collect_repository_sessions(checkout_path, repository):
@@ -213,25 +219,6 @@ def select_repository_session(session_rows, source_session, target_session=''):
     if len(strongest_sessions) == 1:
         return strongest_sessions[0]
     raise ValueError('Multiple tmux sessions match this repository. Choose one with --session NAME or $ID.')
-
-
-def create_agent_worktree(pane_id, branch, checkout, base):
-    if not pane_id or not branch or not checkout:
-        raise ValueError('start requires a branch, --checkout PATH, and a tmux pane (--pane %ID outside tmux).')
-    if run(['tmux', 'display-message', '-p', '-t', pane_id, '#{pane_id}'], check=True) != pane_id:
-        raise ValueError('The target tmux pane no longer exists.')
-    worktree_listing = run(['git', 'worktree', 'list', '--porcelain', '-z'], check=True)
-    for worktree_candidate in worktrees.worktree_candidates(worktree_listing):
-        worktree_path, worktree_branch = worktree_candidate.split('\t', 1)
-        if worktree_branch == branch:
-            return Path(worktree_path).resolve()
-    checkout_path = Path(checkout).expanduser().resolve()
-    existing_branch = run(['git', 'show-ref', '--verify', f'refs/heads/{branch}'])
-    # Create a separate checkout without moving, stashing, or changing the shared worktree.
-    branch_arguments = [] if existing_branch else ['-b', branch]
-    starting_commit = branch if existing_branch else base
-    run(['git', 'worktree', 'add', *branch_arguments, '--', str(checkout_path), starting_commit], check=True)
-    return checkout_path
 
 
 def record_branch(pane_id, working_directory, reference='', *, source, session_id='', window_name=''):
@@ -400,6 +387,8 @@ def open_picker(client_name):
 def pick_pane(client_name, selection_path=''):
     if not shutil.which('fzf'):
         raise ValueError('Install fzf to use the agent window picker.')
+    if not shutil.which('worktree-manager'):
+        raise ValueError('Install worktree-manager to use the agent window picker; it resolves pasted PRs.')
     pane_rows = group_window_rows(collect_pane_rows())
     selected = choose_row(pane_rows)
     if not selected:
@@ -599,7 +588,7 @@ def choose_row(pane_rows):
         while True:
             scoped_rows = filter_repository_rows(pane_rows, repository_scope)
             write_picker_snapshot(preview_path, scoped_rows, column_widths)
-            selection = picker.run_picker(preview_path, query, [*picker_arguments, '--preview=' + preview_command,
+            selection = run_live_lookup_picker(preview_path, query, [*picker_arguments, '--preview=' + preview_command,
                                             '--preview-window=down,35%,wrap,border-top', '--print-query', '--expect=ctrl-d,alt-o',
                                             '--prompt=Window / branch / PR > ',
                                             '--header=↑/↓ choose · Enter jump · Esc cancel · Alt+O PR in Chrome · Ctrl+D repository · Ctrl+/ details\n'
@@ -651,6 +640,12 @@ def choose_row(pane_rows):
                     repository_scope = '' if selected_repository == '*' else selected_repository
 
 
+def run_live_lookup_picker(preview_path, query, fzf_arguments):
+    # worktree-manager adds the per-keystroke binds that resolve pasted PRs and branches to rows.
+    return subprocess.run(['worktree-manager', 'picker', 'run', '--data', str(preview_path), '--query', query,
+                           '--', *fzf_arguments], text=True, stdout=subprocess.PIPE)
+
+
 def selected_pr_urls(selected_row, query, preview_path):
     if not selected_row:
         return []
@@ -662,6 +657,11 @@ def selected_pr_urls(selected_row, query, preview_path):
             return [query_pr_url]
         return []
     return recorded_pr_urls(selected_row)
+
+
+def query_result_path(preview_path, query):
+    # worktree-manager's picker records each query's matching row IDs under this name.
+    return preview_path.with_name('query-' + hashlib.sha256(query.encode()).hexdigest() + '.json')
 
 
 def recorded_pr_urls(selected_row):
@@ -688,9 +688,12 @@ def filter_repository_rows(pane_rows, repository_scope):
 
 def write_picker_snapshot(preview_path, pane_rows, column_widths):
     destination_rows = {row['pane']: {**row, 'associations': navigation_associations(row)} for row in pane_rows}
-    picker.write_snapshot(preview_path, destination_rows, [format_row(row, column_widths) for row in pane_rows],
-                          {'missing_destination': 'No tmux pane has recorded {branch}. Its agent may be outside tmux. '
-                                                  'Link older work explicitly, or clear the URL to search windows.'})
+    # These three files are worktree-manager's picker input; `picker run` resets its own query state.
+    preview_path.write_text(json.dumps(destination_rows))
+    preview_path.with_name('candidates.txt').write_text('\n'.join(format_row(row, column_widths) for row in pane_rows))
+    preview_path.with_name('options.json').write_text(json.dumps({
+        'missing_destination': 'No tmux pane has recorded {branch}. Its agent may be outside tmux. '
+                               'Link older work explicitly, or clear the URL to search windows.'}))
 
 
 def format_row(pane_row, column_widths=(30, 18, 24)):

@@ -98,13 +98,13 @@ class SearchTests(unittest.TestCase):
                 search.claim_window('%1', {**window_owner, 'url': 'https://github.com/owner/repo/pull/8'})
 
     def test_start_opens_window_in_source_session_using_existing_checkout(self):
-        with patch.object(search, 'create_agent_worktree', return_value=Path('/existing')), \
+        with patch.object(search, 'existing_branch_worktree', return_value=Path('/existing')), \
              patch.object(search, 'claimed_windows', return_value=[]), \
              patch.object(search, 'collect_repository_sessions', return_value=[{'id': '$7', 'name': 'repo', 'repository': '', 'match': 2}]), \
              patch.object(search, 'record_branch') as claims, \
              patch.object(search, 'run', side_effect=['$7', 'git@github.com:owner/repo.git', '%99', '']) as commands, \
              redirect_stdout(io.StringIO()) as output:
-            search.start_branch_window('%42', 'feature', '/proposed', 'main', 'Feature purpose', 'session-id')
+            search.start_branch_window('%42', 'feature', '/proposed', 'Feature purpose', 'session-id')
         commands.assert_any_call(['tmux', 'new-window', '-d', '-P', '-F', '#{pane_id}',
                                   '-t', '$7:', '-n', 'Feature purpose', '-c', '/existing'], check=True)
         claims.assert_called_once_with('%99', '/existing', source='claim', session_id='session-id', window_name='Feature purpose')
@@ -112,14 +112,40 @@ class SearchTests(unittest.TestCase):
 
     def test_start_reuses_owned_window_instead_of_creating_a_duplicate(self):
         window_owner = {'repository': 'github.com/owner/repo', 'branch': 'feature', 'checkout': '/existing'}
-        with patch.object(search, 'create_agent_worktree', return_value=Path('/existing')), \
+        with patch.object(search, 'existing_branch_worktree', return_value=Path('/existing')), \
              patch.object(search, 'claimed_windows', return_value=[{'window': '@9', 'pane': '%99', 'owner': window_owner}]), \
              patch.object(search, 'record_branch') as claims, \
              patch.object(search, 'run', side_effect=['$7', 'git@github.com:owner/repo.git']) as commands, \
              redirect_stdout(io.StringIO()):
-            search.start_branch_window('%42', 'feature', '/proposed', 'main')
+            search.start_branch_window('%42', 'feature', '/proposed')
         self.assertEqual(commands.call_count, 2)
         self.assertEqual(claims.call_args.args[:2], ('%99', '/existing'))
+
+    def test_start_requires_an_existing_worktree_on_the_requested_branch(self):
+        with tempfile.TemporaryDirectory() as directory:
+            with self.assertRaisesRegex(ValueError, 'worktree-manager --branch feature'):
+                search.existing_branch_worktree('feature', str(Path(directory, 'missing')))
+            subprocess.run(['git', 'init', '-q', '-b', 'other', directory], check=True)
+            with self.assertRaisesRegex(ValueError, 'is on other, not feature'):
+                search.existing_branch_worktree('feature', directory)
+            self.assertEqual(search.existing_branch_worktree('other', directory), Path(directory).resolve())
+
+    def test_picker_snapshot_writes_worktree_manager_input_files(self):
+        with tempfile.TemporaryDirectory() as directory:
+            preview_path = Path(directory, 'panes.json')
+            pane_rows = [{'pane': '%1', 'label': 'Example', 'command': 'codex', 'associations': [
+                {'repository': 'github.com/owner/repo', 'branch': 'feature', 'source': 'link'}]}]
+            search.write_picker_snapshot(preview_path, pane_rows, (30, 18, 24))
+            self.assertEqual(json.loads(preview_path.read_text())['%1']['associations'][0]['branch'], 'feature')
+            self.assertTrue(Path(directory, 'candidates.txt').read_text().startswith('%1\t'))
+            self.assertIn('{branch}', json.loads(Path(directory, 'options.json').read_text())['missing_destination'])
+
+    def test_live_lookup_picker_hands_fzf_arguments_to_worktree_manager(self):
+        with patch.object(search.subprocess, 'run') as picker_process:
+            search.run_live_lookup_picker(Path('/snapshot/panes.json'), 'feature', ['fzf', '--ansi'])
+        picker_process.assert_called_once_with(
+            ['worktree-manager', 'picker', 'run', '--data', '/snapshot/panes.json', '--query', 'feature', '--', 'fzf', '--ansi'],
+            text=True, stdout=subprocess.PIPE)
 
     def test_session_routing_prefers_repository_metadata_over_source_directory(self):
         session_rows = [{'id': '$1', 'name': 'source', 'repository': '', 'match': 2},
@@ -146,13 +172,13 @@ class SearchTests(unittest.TestCase):
         self.assertEqual(search.select_repository_session(session_rows, '$1'), '')
 
     def test_start_creates_a_repository_session_when_none_matches(self):
-        with patch.object(search, 'create_agent_worktree', return_value=Path('/existing')), \
+        with patch.object(search, 'existing_branch_worktree', return_value=Path('/existing')), \
              patch.object(search, 'claimed_windows', return_value=[]), \
              patch.object(search, 'collect_repository_sessions', return_value=[]), \
              patch.object(search, 'record_branch'), \
              patch.object(search, 'run', side_effect=['$7', 'git@github.com:owner/repo.git', '%99', '']) as commands, \
              redirect_stdout(io.StringIO()):
-            search.start_branch_window('%42', 'feature', '/proposed', 'main', 'Feature purpose')
+            search.start_branch_window('%42', 'feature', '/proposed', 'Feature purpose')
         commands.assert_any_call(['tmux', 'new-session', '-d', '-P', '-F', '#{pane_id}',
                                   '-s', 'repo', '-n', 'Feature purpose', '-c', '/existing'], check=True)
 
@@ -251,13 +277,19 @@ class SearchTests(unittest.TestCase):
             {'pane': '%2', 'label': 'Wrong', 'command': 'codex', 'associations': [
                 {'repository': 'github.com/owner/other', 'branch': 'second'}]},
         ]
-        picker_results = [subprocess.CompletedProcess([], 0, '\nctrl-d\n'),
-                          subprocess.CompletedProcess([], 0, 'owner/repo\ngithub.com/owner/other\towner/other\n'),
-                          subprocess.CompletedProcess([], 130, '')]
-        with patch.object(search.subprocess, 'run', side_effect=picker_results) as pickers, \
+        window_picker_results = iter([subprocess.CompletedProcess([], 0, '\nctrl-d\n'),
+                                      subprocess.CompletedProcess([], 130, '')])
+        window_picker_candidates = []
+        def run_window_picker(preview_path, query, fzf_arguments):
+            # The snapshot directory is removed when choose_row returns, so capture each scope's rows now.
+            window_picker_candidates.append(preview_path.with_name('candidates.txt').read_text())
+            return next(window_picker_results)
+        repository_picker_result = subprocess.CompletedProcess([], 0, 'owner/repo\ngithub.com/owner/other\towner/other\n')
+        with patch.object(search, 'run_live_lookup_picker', side_effect=run_window_picker), \
+             patch.object(search.subprocess, 'run', return_value=repository_picker_result), \
              patch.object(search, 'run', return_value='github.com/owner/repo\towner/repo\t(1 window)'):
             search.choose_row(pane_rows)
-        scoped_candidates = pickers.call_args_list[2].kwargs['input']
+        scoped_candidates = window_picker_candidates[1]
         self.assertIn('%1\t', scoped_candidates)
         self.assertNotIn('%2\t', scoped_candidates)
 
@@ -306,7 +338,7 @@ class SearchTests(unittest.TestCase):
             {'repository': 'github.com/owner/repo', 'branch': 'other', 'source': 'link', 'url': pr_url}]}]
         picker_results = [subprocess.CompletedProcess([], 0, 'Feature\nalt-o\n%1\tFeature\n'),
                           subprocess.CompletedProcess([], 130, '')]
-        with patch.object(search.picker, 'run_picker', side_effect=picker_results) as pickers, \
+        with patch.object(search, 'run_live_lookup_picker', side_effect=picker_results) as pickers, \
              patch.object(search, 'run') as commands:
             self.assertEqual(search.choose_row(pane_rows), '')
         commands.assert_called_once_with(['open', '-a', 'Google Chrome', pr_url], check=True)
@@ -316,7 +348,7 @@ class SearchTests(unittest.TestCase):
         pane_rows = [{'pane': '%1', 'label': 'Shell', 'command': 'zsh', 'associations': []}]
         for selection_output in ['\nalt-o\n%1\tShell\n', '\nalt-o\n']:
             with self.subTest(selection_output=selection_output), \
-                 patch.object(search.picker, 'run_picker', side_effect=[
+                 patch.object(search, 'run_live_lookup_picker', side_effect=[
                      subprocess.CompletedProcess([], 1, selection_output),
                      subprocess.CompletedProcess([], 130, '')]) as pickers, \
                  patch.object(search, 'run') as commands:
@@ -335,18 +367,6 @@ class SearchTests(unittest.TestCase):
             search.query_result_path(preview_path, query).write_text('["%1"]')
             self.assertEqual(search.selected_pr_urls(pane_row, query, preview_path),
                              ['https://github.com/owner/repo/pull/80'])
-
-    def test_snapshot_scope_change_discards_previous_query_validations(self):
-        with tempfile.TemporaryDirectory() as directory:
-            preview_path = Path(directory, 'panes.json')
-            search.query_result_path(preview_path, 'feature').write_text('["%2"]')
-            preview_path.with_name('external-query').touch()
-            pane_rows = [{'pane': '%1', 'label': 'Example', 'command': 'codex', 'associations': []}]
-            search.write_picker_snapshot(preview_path, pane_rows, (30, 18, 24))
-            self.assertFalse(search.query_result_path(preview_path, 'feature').exists())
-            self.assertFalse(preview_path.with_name('external-query').exists())
-            self.assertEqual(list(json.loads(preview_path.read_text())), ['%1'])
-            self.assertEqual(json.loads(search.query_result_path(preview_path, '').read_text()), ['%1'])
 
     def test_branch_history_has_independent_keys_and_stable_repeats(self):
         stored_options = {}
@@ -442,54 +462,6 @@ class SearchTests(unittest.TestCase):
         self.assertIn('/repo', search.format_details(pane_row))
         self.assertIn('https://github.com/owner/repo/pull/7', search.format_details(pane_row))
 
-    def test_pr_query_resolves_results_before_enter_and_restores_text_search(self):
-        with tempfile.TemporaryDirectory() as directory:
-            preview_path = Path(directory, 'panes.json')
-            preview_path.write_text(json.dumps({'%1': {'pane': '%1', 'associations': [
-                {'repository': 'github.com/owner/repo', 'branch': 'feature'}]}}))
-            Path(directory, 'candidates.txt').write_text('%1\tAuthor pane\n%2\tOther pane')
-            with patch.object(search.github, 'resolve_pr', return_value=('github.com/owner/repo', 'feature')), \
-                 redirect_stdout(io.StringIO()) as output:
-                search.update_query_results(preview_path, 'https://github.com/owner/repo/pull/7')
-            self.assertIn('%1\t', output.getvalue())
-            self.assertIn('Author pane', output.getvalue())
-            self.assertIn('PR #7', output.getvalue())
-            with redirect_stdout(io.StringIO()) as output:
-                search.update_query_results(preview_path, 'Other pane')
-            self.assertIn('%2\tOther pane', output.getvalue())
-
-    def test_recorded_pr_url_search_is_local(self):
-        associations = [
-            {'pane': '%2', 'associations': [{'repository': 'github.com/owner/repo', 'branch': 'feature',
-                'source': 'claim', 'url': 'https://github.com/Owner/Repo/pull/7'}]},
-            {'pane': '%3', 'associations': [{'repository': 'github.com/owner/repo', 'branch': 'feature',
-                'source': 'claim'}]},
-        ]
-        with tempfile.TemporaryDirectory() as directory:
-            preview_path = Path(directory, 'panes.json')
-            preview_path.write_text(json.dumps({row['pane']: row for row in associations}))
-            Path(directory, 'candidates.txt').write_text('%2\tClaimed feature\n%3\tAnother claim')
-            with patch.object(search.github, 'resolve_pr', side_effect=AssertionError('Unexpected GitHub lookup')), \
-                 redirect_stdout(io.StringIO()) as output:
-                search.update_query_results(preview_path, 'https://github.com/OWNER/repo/pull/7/files#review')
-            self.assertIn('%2\t', output.getvalue())
-            self.assertIn('PR #7', output.getvalue())
-            self.assertIn('%3\t', output.getvalue())
-
-    def test_pr_query_reports_missing_history_and_api_errors_in_picker(self):
-        with tempfile.TemporaryDirectory() as directory:
-            preview_path = Path(directory, 'panes.json')
-            preview_path.write_text('{}')
-            Path(directory, 'candidates.txt').write_text('')
-            with patch.object(search.github, 'resolve_pr', return_value=('github.com/owner/repo', 'absent')), \
-                 redirect_stdout(io.StringIO()) as output:
-                search.update_query_results(preview_path, 'https://github.com/owner/repo/pull/7')
-            self.assertIn('No matching destination for branch absent', output.getvalue())
-            with patch.object(search.github, 'resolve_pr', side_effect=ValueError('not found [404]')), \
-                 redirect_stdout(io.StringIO()) as output:
-                search.update_query_results(preview_path, 'https://github.com/owner/repo/pull/8')
-            self.assertIn('PR lookup failed:', output.getvalue())
-
     def test_wezterm_destination_uses_existing_client_and_prefers_current_when_possible(self):
         panes = [{'tty_name': '/dev/one', 'pane_id': 0, 'tab_id': 1},
                  {'tty_name': '/dev/two', 'pane_id': 2, 'tab_id': 3}]
@@ -534,54 +506,6 @@ class SearchTests(unittest.TestCase):
                        '/test/bin/tmux', '-S', '/tmp/isolated-tmux.sock',
                        'attach-session', '-t', '$7'], executed_commands)
         self.assertEqual(executed_commands[-1], ['wezterm', 'cli', 'activate-pane', '--pane-id', '42'])
-
-    def test_live_search_dispatch_only_reloads_for_prs_claims_and_mode_changes(self):
-        pane_rows = [{'associations': [{'branch': 'feature', 'source': 'claim'}]}]
-        with tempfile.TemporaryDirectory() as directory:
-            preview_path = Path(directory, 'panes.json')
-            change_command = search.picker.query_change_command('echo query', preview_path.with_name('candidates.txt'), exact_queries=['feature'])
-            def changed_query(query):
-                return subprocess.check_output(['/bin/sh', '-c', change_command], text=True,
-                                               env={**os.environ, 'FZF_QUERY': query}).strip()
-            for query in ['f', 'fea', 'window name', 'https://github.com/owner/repo/pull/']:
-                self.assertEqual(changed_query(query), '')
-            self.assertTrue(changed_query('feature').startswith('disable-search+reload('))
-            self.assertTrue(changed_query('features').startswith('enable-search+reload(cat '))
-            self.assertTrue(changed_query('features again').startswith('enable-search+reload(cat '))
-            subprocess.check_output(['/bin/sh', '-c', search.picker.query_change_command('echo query', preview_path.with_name('candidates.txt'), exact_queries=['feature'], on_load=True)],
-                                    env={**os.environ, 'FZF_QUERY': 'features again'})
-            self.assertEqual(changed_query('features again'), '')
-            self.assertTrue(changed_query('https://github.com/owner/repo/pull/7').startswith('disable-search+reload('))
-            self.assertTrue(changed_query('').startswith('enable-search+reload(cat '))
-            subprocess.check_output(['/bin/sh', '-c', search.picker.query_change_command('echo query', preview_path.with_name('candidates.txt'), exact_queries=['feature'], on_load=True)],
-                                    env={**os.environ, 'FZF_QUERY': ''})
-            self.assertEqual(changed_query(''), '')
-
-    def test_live_search_accepts_snapshot_panes_without_external_query_results(self):
-        with tempfile.TemporaryDirectory() as directory:
-            preview_path = Path(directory, 'panes.json')
-            preview_path.write_text(json.dumps({'%1': {'associations': []}}))
-            with redirect_stdout(io.StringIO()) as output:
-                search.print_accept_action(preview_path, 'feature', '%1')
-            self.assertEqual(output.getvalue().strip(), 'accept')
-            with redirect_stdout(io.StringIO()) as output:
-                search.print_accept_action(preview_path, 'feature', '!')
-            self.assertNotEqual(output.getvalue().strip(), 'accept')
-
-    def test_enter_rejects_stale_rows_while_query_results_are_updating(self):
-        with tempfile.TemporaryDirectory() as directory:
-            preview_path = Path(directory, 'panes.json')
-            preview_path.write_text(json.dumps({'%1': {'associations': []}, '%2': {'associations': []}}))
-            with redirect_stdout(io.StringIO()) as output:
-                search.print_accept_action(preview_path, 'https://github.com/owner/repo/pull/7', '%1')
-            self.assertNotEqual(output.getvalue().strip(), 'accept')
-            search.query_result_path(preview_path, 'https://github.com/owner/repo/pull/7').write_text('["%2"]')
-            with redirect_stdout(io.StringIO()) as output:
-                search.print_accept_action(preview_path, 'https://github.com/owner/repo/pull/7', '%1')
-            self.assertNotEqual(output.getvalue().strip(), 'accept')
-            with redirect_stdout(io.StringIO()) as output:
-                search.print_accept_action(preview_path, 'https://github.com/owner/repo/pull/7', '%2')
-            self.assertEqual(output.getvalue().strip(), 'accept')
 
     def test_popup_closes_and_redraws_before_navigation(self):
         calls = []
@@ -638,29 +562,6 @@ class SearchTests(unittest.TestCase):
             with patch.object(search, 'run', side_effect=run_in_repository('github.com/base/repo')) as commands:
                 search.record_branch('%42', '/worktrees/feature', 'https://github.com/base/repo/pull/7', source='claim')
                 self.assertEqual(json.loads(commands.call_args.args[0][-1])['repository'], 'github.com/fork/repo')
-
-    def test_start_creates_isolated_worktree_without_changing_shared_checkout(self):
-        with tempfile.TemporaryDirectory() as directory:
-            repository_path = Path(directory, 'repo')
-            repository_path.mkdir()
-            search.run(['git', 'init', '-b', 'main', str(repository_path)], check=True)
-            search.run(['git', '-C', str(repository_path), '-c', 'user.name=Test', '-c', 'user.email=test@example.com',
-                        '-c', 'core.hooksPath=/dev/null', 'commit', '--allow-empty', '-m', 'Initial'], check=True)
-            checkout_path = Path(directory, 'feature-worktree')
-            original_run = search.run
-            def run_in_repository(command, **kwargs):
-                if command[0] == 'tmux':
-                    return '%42'
-                return original_run(['git', '-C', str(repository_path), *command[1:]], **kwargs)
-            with patch.object(search, 'run', side_effect=run_in_repository):
-                created_path = search.create_agent_worktree('%42', 'eq/feat/example', str(checkout_path), 'HEAD')
-            self.assertEqual(created_path, checkout_path.resolve())
-            self.assertEqual(search.run(['git', '-C', str(repository_path), 'branch', '--show-current']), 'main')
-            self.assertEqual(search.run(['git', '-C', str(checkout_path), 'branch', '--show-current']), 'eq/feat/example')
-            with patch.object(search, 'run', side_effect=run_in_repository):
-                reused_path = search.create_agent_worktree('%42', 'eq/feat/example', str(Path(directory, 'unused')), 'HEAD')
-            self.assertEqual(reused_path, created_path)
-            self.assertFalse(Path(directory, 'unused').exists())
 
     def test_cancel_does_not_switch(self):
         with patch.object(search, 'collect_pane_rows', return_value=[]), \

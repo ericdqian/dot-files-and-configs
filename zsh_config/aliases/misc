@@ -1,5 +1,11 @@
 alias cl="claude"
 alias cls="claude --model sonnet --effort high"
+# cl-<name> runs claude as each account cl-acc has created (~/.claude-<name>).
+# Accounts created after this shell started need a new shell or `cl-acc <name>`.
+for claude_account_dir in ~/.claude-*(/N); do
+  alias "cl-${claude_account_dir:t:s/.claude-//}"="cl-acc ${claude_account_dir:t:s/.claude-//}"
+done
+unset claude_account_dir
 alias et="exit"
 alias co="codex"
 alias cos="codex -m gpt-6-luna -c model_reasoning_effort=\"high\""

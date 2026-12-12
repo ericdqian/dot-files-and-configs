@@ -64,7 +64,7 @@ run_account() {
 
     local account_config_dir="$HOME/.claude-$account_name"
     if [[ ! -d "$account_config_dir" ]]; then
-        echo "cl-acc: creating $account_config_dir; log in with /login" >&2
+        echo "cl-acc: creating $account_config_dir; log in with /login, then open a new shell to get the cl-$account_name alias" >&2
         mkdir -p "$account_config_dir"
     fi
     # Side effect on purpose: relinking on every run picks up shared entries

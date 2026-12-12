@@ -9,9 +9,9 @@
 # commands) is symlinked from ~/.claude so every account behaves the same.
 #
 # Usage:
-#   claude-account <name> [claude args...]   run claude as <name>, creating it on first use
-#   claude-account list                      list accounts and their config directories
-#   claude-account default [claude args...]  run claude with the normal ~/.claude
+#   cl-acc <name> [claude args...]   run claude as <name>, creating it on first use
+#   cl-acc list                      list accounts and their config directories
+#   cl-acc default [claude args...]  run claude with the normal ~/.claude
 #
 # The first run of a new account opens Claude Code; log in with /login.
 
@@ -58,13 +58,13 @@ run_account() {
     local account_name="$1"
     shift
     if [[ ! "$account_name" =~ ^[A-Za-z0-9_-]+$ ]]; then
-        echo "claude-account: account names may only use letters, digits, '-' and '_': $account_name" >&2
+        echo "cl-acc: account names may only use letters, digits, '-' and '_': $account_name" >&2
         exit 1
     fi
 
     local account_config_dir="$HOME/.claude-$account_name"
     if [[ ! -d "$account_config_dir" ]]; then
-        echo "claude-account: creating $account_config_dir; log in with /login" >&2
+        echo "cl-acc: creating $account_config_dir; log in with /login" >&2
         mkdir -p "$account_config_dir"
     fi
     # Side effect on purpose: relinking on every run picks up shared entries

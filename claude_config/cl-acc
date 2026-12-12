@@ -8,10 +8,16 @@
 # configuration (instructions, settings, status line, skills, agents,
 # commands) is symlinked from ~/.claude so every account behaves the same.
 #
+# An account can record the email it is expected to be logged in as. Every
+# launch then checks the account's actual login against it before starting
+# Claude Code, so a wrong login is caught at startup.
+#
 # Usage:
 #   cl-acc <name> [claude args...]   run claude as <name>, creating it on first use
-#   cl-acc list                      list accounts and their config directories
 #   cl-acc default [claude args...]  run claude with the normal ~/.claude
+#   cl-acc list                      list accounts, their config directories and expected emails
+#   cl-acc email <name> [email]      show, or set, the email <name> must be logged in as
+#   cl-acc email <name> --clear      stop checking <name>'s login email
 #
 # The first run of a new account opens Claude Code; log in with /login.
 
@@ -19,23 +25,29 @@ set -euo pipefail
 
 readonly default_config_dir="$HOME/.claude"
 readonly shared_config_entries=(CLAUDE.md settings.json statusline.sh skills agents commands)
+readonly expected_email_file_name="cl-acc-expected-email"
 
 main() {
-    local requested_account="${1:-}"
-    case "$requested_account" in
+    local requested_command="${1:-}"
+    case "$requested_command" in
         "" | -h | --help)
             print_usage
             ;;
         list)
             list_accounts
             ;;
+        email)
+            shift
+            manage_expected_email "$@"
+            ;;
         default)
             shift
+            check_login_email default "$default_config_dir"
             exec env -u CLAUDE_CONFIG_DIR claude "$@"
             ;;
         *)
             shift
-            run_account "$requested_account" "$@"
+            run_account "$requested_command" "$@"
             ;;
     esac
 }
@@ -45,24 +57,53 @@ print_usage() {
 }
 
 list_accounts() {
-    printf '%-16s %s\n' default "$default_config_dir"
+    printf '%-16s %-40s %s\n' default "$default_config_dir" "$(read_expected_email "$default_config_dir")"
     local account_config_dir
     for account_config_dir in "$HOME"/.claude-*/; do
         [[ -d "$account_config_dir" ]] || continue
         account_config_dir="${account_config_dir%/}"
-        printf '%-16s %s\n' "${account_config_dir##*/.claude-}" "$account_config_dir"
+        printf '%-16s %-40s %s\n' "${account_config_dir##*/.claude-}" "$account_config_dir" "$(read_expected_email "$account_config_dir")"
     done
+}
+
+manage_expected_email() {
+    local account_name="${1:-}"
+    local requested_email="${2:-}"
+    if [[ -z "$account_name" ]]; then
+        echo "cl-acc: usage: cl-acc email <name> [email | --clear]" >&2
+        exit 1
+    fi
+    local account_config_dir
+    account_config_dir="$(config_dir_for_account "$account_name")"
+    local expected_email_file="$account_config_dir/$expected_email_file_name"
+
+    if [[ -z "$requested_email" ]]; then
+        read_expected_email "$account_config_dir"
+        return
+    fi
+    if [[ ! -d "$account_config_dir" ]]; then
+        echo "cl-acc: no account named $account_name; create it with: cl-acc $account_name" >&2
+        exit 1
+    fi
+    if [[ "$requested_email" == "--clear" ]]; then
+        rm -f "$expected_email_file"
+        echo "cl-acc: $account_name no longer checks its login email"
+        return
+    fi
+    if [[ "$requested_email" != *@* ]]; then
+        echo "cl-acc: not an email address: $requested_email" >&2
+        exit 1
+    fi
+    printf '%s\n' "$requested_email" > "$expected_email_file"
+    echo "cl-acc: $account_name must now be logged in as $requested_email"
 }
 
 run_account() {
     local account_name="$1"
     shift
-    if [[ ! "$account_name" =~ ^[A-Za-z0-9_-]+$ ]]; then
-        echo "cl-acc: account names may only use letters, digits, '-' and '_': $account_name" >&2
-        exit 1
-    fi
+    local account_config_dir
+    account_config_dir="$(config_dir_for_account "$account_name")"
 
-    local account_config_dir="$HOME/.claude-$account_name"
     if [[ ! -d "$account_config_dir" ]]; then
         echo "cl-acc: creating $account_config_dir; log in with /login, then open a new shell to get the cl-$account_name alias" >&2
         mkdir -p "$account_config_dir"
@@ -70,8 +111,22 @@ run_account() {
     # Side effect on purpose: relinking on every run picks up shared entries
     # added to ~/.claude after the account was created.
     link_shared_config "$account_config_dir"
+    check_login_email "$account_name" "$account_config_dir"
 
     CLAUDE_CONFIG_DIR="$account_config_dir" exec claude "$@"
+}
+
+config_dir_for_account() {
+    local account_name="$1"
+    if [[ "$account_name" == default ]]; then
+        echo "$default_config_dir"
+        return
+    fi
+    if [[ ! "$account_name" =~ ^[A-Za-z0-9_-]+$ ]]; then
+        echo "cl-acc: account names may only use letters, digits, '-' and '_': $account_name" >&2
+        exit 1
+    fi
+    echo "$HOME/.claude-$account_name"
 }
 
 # Symlink each shared entry from ~/.claude into the account's config directory.
@@ -89,6 +144,72 @@ link_shared_config() {
         fi
         ln -sfn "$shared_source" "$account_target"
     done
+}
+
+# Compare the account's login with its expected email before launching.
+# Not logged in yet: note the expected email and continue, so /login is
+# reachable. Logged in as someone else: stop, unless an interactive user
+# chooses to continue (for example to /login again). Exits on refusal.
+check_login_email() {
+    local account_name="$1"
+    local account_config_dir="$2"
+    local expected_email
+    expected_email="$(read_expected_email "$account_config_dir")"
+    [[ -n "$expected_email" ]] || return 0
+
+    local logged_in_email
+    if ! logged_in_email="$(read_logged_in_email "$account_config_dir")"; then
+        echo "cl-acc: could not read $account_name's login; skipping the email check" >&2
+        return 0
+    fi
+    if [[ -z "$logged_in_email" ]]; then
+        echo "cl-acc: $account_name is not logged in; log in with /login as $expected_email" >&2
+        return 0
+    fi
+    if [[ "$(lowercase "$logged_in_email")" == "$(lowercase "$expected_email")" ]]; then
+        return 0
+    fi
+
+    echo "cl-acc: $account_name is logged in as $logged_in_email, but expects $expected_email" >&2
+    if [[ ! -t 0 || ! -t 2 ]]; then
+        exit 1
+    fi
+    local continue_answer
+    read -r -p "Start Claude anyway (for example to /login again)? [y/N] " continue_answer
+    if [[ ! "$continue_answer" =~ ^[Yy]$ ]]; then
+        exit 1
+    fi
+}
+
+read_expected_email() {
+    local account_config_dir="$1"
+    local expected_email_file="$account_config_dir/$expected_email_file_name"
+    if [[ -f "$expected_email_file" ]]; then
+        head -n 1 "$expected_email_file"
+    fi
+}
+
+# Prints the email the account is logged in as, or nothing when logged out.
+# Fails when Claude Code's auth status cannot be read.
+read_logged_in_email() {
+    local account_config_dir="$1"
+    local auth_status_json
+    if [[ "$account_config_dir" == "$default_config_dir" ]]; then
+        auth_status_json="$(env -u CLAUDE_CONFIG_DIR claude auth status --json 2>/dev/null)" || true
+    else
+        auth_status_json="$(CLAUDE_CONFIG_DIR="$account_config_dir" claude auth status --json 2>/dev/null)" || true
+    fi
+    # `claude auth status` exits non-zero when logged out but still prints
+    # JSON, so only unparseable output counts as a failure.
+    printf '%s' "$auth_status_json" | python3 -c '
+import json, sys
+auth_status = json.load(sys.stdin)
+print(auth_status.get("email") or "" if auth_status.get("loggedIn") else "")
+' 2>/dev/null
+}
+
+lowercase() {
+    printf '%s' "$1" | tr '[:upper:]' '[:lower:]'
 }
 
 main "$@"

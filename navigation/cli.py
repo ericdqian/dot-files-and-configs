@@ -16,7 +16,9 @@ def main():
     parser.add_argument('reference', nargs='?', default='')
     parser.add_argument('--data', default='')
     parser.add_argument('--selected', default='')
-    arguments = parser.parse_args()
+    # Python 3.12 argparse leaves a trailing optional positional unmatched after options;
+    # intermixed parsing accepts the fzf callbacks that append it, such as `--data FILE {1}`.
+    arguments = parser.parse_intermixed_args()
     if arguments.action == 'worktree-branch':
         print(worktrees.resolve_worktree_pr_branch(arguments.reference))
     elif arguments.action == 'pick-worktree':

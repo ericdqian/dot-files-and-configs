@@ -36,7 +36,9 @@ def main():
     parser.add_argument('--name', default='', help='Short description for the branch window.')
     parser.add_argument('--session', default='', help='Exact destination tmux session name or stable $ID.')
     parser.add_argument('--agent-session', default=os.environ.get('CODEX_SESSION_ID', os.environ.get('CLAUDE_CODE_SESSION_ID', '')))
-    arguments = parser.parse_args()
+    # Python 3.12 argparse leaves a trailing optional positional unmatched after options;
+    # intermixed parsing accepts the fzf callbacks that append it, such as `--data FILE {1}`.
+    arguments = parser.parse_intermixed_args()
     if arguments.action in {'start', 'claim', 'restore-claims'}:
         # Serialize ownership checks and writes across agents sharing the tmux server.
         run(['tmux', 'wait-for', '-L', 'agent-nav-ownership'], check=True)
